@@ -4,16 +4,16 @@ swift rlhf \
   --model_type qwen2_5 \
   --adapters /use check point here \
   --train_type lora \
-  --external_plugins /plugin.py \
-  --reward_funcs ts_mse \
+  --external_plugins plugin_MTRS.py \
+  --reward_funcs ts_format ts_length ts_mse \
   --use_vllm true \
   --vllm_mode colocate \
   --vllm_gpu_memory_utilization 0.5 \
-  --vllm_max_model_len 4096 \
+  --vllm_max_model_len 32768 \
   --torch_dtype bfloat16 \
   --dataset /enter data after filtering here \
   --load_from_cache_file true \
-  --max_completion_length 512 \
+  --max_completion_length 32768 \
   --num_train_epochs 10 \
   --per_device_train_batch_size 2 \
   --per_device_eval_batch_size 2 \
@@ -32,3 +32,7 @@ swift rlhf \
   --generation_batch_size 8 \
   --temperature 0.9 \
   --log_completions true
+
+# ms-swift sums ts_format, ts_length, and ts_mse with weight 1, then applies the
+# group advantage in forecast_protocol.group_advantages: sample std (ddof=1)
+# and epsilon 1e-4. A zero group std yields advantage 0. Keep num_generations > 1.

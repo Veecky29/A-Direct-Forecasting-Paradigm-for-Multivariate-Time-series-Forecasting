@@ -1,95 +1,131 @@
-# === configurations ===
-INPUT_PATH   = 
-OUTPUT_PATH  = 
-REQUIRED_LEN = 96, 192, 336, 720
-THRESHOLD    = 0.2
-RESPONSE_KEY = "response"   
-LABEL_KEY    = "labels"     
-# =========================
+"""Select bad training cases for TRF.
 
+A case is kept when the forecast is not a complete canonical matrix, or when
+its per-sample MSE on the training-standardized scale (after inverse window
+RevIN) is strictly above the threshold. The written jsonl is a GRPO set:
+system and user turns, plus a solution column. The assistant target is not
+copied into the prompt. Test references are refused.
+"""
+
+from __future__ import annotations
+
+import argparse
 import json
-import re
-import ast
+from pathlib import Path
+
 import numpy as np
 
-def clean_and_parse_array(text):
-    if isinstance(text, (list, tuple, np.ndarray)):
-        try:
-            return np.array(text, dtype=float)
-        except Exception:
-            return np.array([])
-    if not isinstance(text, str):
-        return np.array([])
+from forecast_protocol import grpo_record, is_bad_case, per_sample_mse
 
-    try:
-        arr = ast.literal_eval(text)
-        return np.array(arr, dtype=float)
-    except Exception:
-        pass
 
-    try:
-        cleaned = re.sub(r'[^\d\.\-\,\s\[\]\nEe+]', ' ', text)
-        cleaned = cleaned.replace('\n', ' ').strip('[]')
-        nums = []
-        for tok in cleaned.replace(',', ' ').split():
+def iter_jsonl(path: Path):
+    with path.open(encoding='utf-8') as handle:
+        for line_no, line in enumerate(handle, start=1):
+            if not line.strip():
+                continue
             try:
-                nums.append(float(tok))
-            except Exception:
-                continue
-        return np.array(nums, dtype=float)
-    except Exception:
-        return np.array([])
+                yield json.loads(line)
+            except json.JSONDecodeError as exc:
+                raise ValueError('Invalid JSON at %s:%d' % (path, line_no)) from exc
 
-def compute_mse(yhat, y):
-    if yhat.size == 0 or y.size == 0:
-        return None
-    if yhat.shape != y.shape:
-        return None
-    return float(np.mean((yhat - y) ** 2))
 
-def main():
-    n_total = 0
-    n_len_ok = 0
-    n_bad = 0
-    bad_mses = []
+def prediction_text(record: dict) -> str:
+    for key in ('output', 'response', 'prediction'):
+        if isinstance(record.get(key), str):
+            return record[key]
+    messages = record.get('messages')
+    if isinstance(messages, list) and messages:
+        last = messages[-1]
+        if isinstance(last, dict) and last.get('role') == 'assistant' and isinstance(last.get('content'), str):
+            return last['content']
+    raise ValueError('prediction record has no output string')
 
-    with open(INPUT_PATH, "r", encoding="utf-8") as fin, \
-         open(OUTPUT_PATH, "w", encoding="utf-8") as fout:
-        for line in fin:
-            line = line.strip()
-            if not line:
-                continue
-            n_total += 1
-            try:
-                rec = json.loads(line)
-            except Exception:
-                continue
 
-            resp = clean_and_parse_array(rec.get(RESPONSE_KEY, ""))
-            lab  = clean_and_parse_array(rec.get(LABEL_KEY, ""))
+def index_by_sample(rows: list[dict], path: Path) -> dict[str, dict]:
+    indexed = {}
+    for record in rows:
+        sid = record.get('sample_id')
+        if not sid:
+            raise ValueError('%s is missing sample_id' % path)
+        if sid in indexed:
+            raise ValueError('duplicate sample_id %s in %s' % (sid, path))
+        indexed[sid] = record
+    return indexed
 
-            if len(resp) != REQUIRED_LEN or len(lab) != REQUIRED_LEN:
-                continue
-            n_len_ok += 1
 
-            mse = compute_mse(resp, lab)
+def run(args: argparse.Namespace) -> None:
+    inputs = index_by_sample(list(iter_jsonl(Path(args.inputs))), Path(args.inputs))
+    refs = index_by_sample(list(iter_jsonl(Path(args.references))), Path(args.references))
+    pred_rows = list(iter_jsonl(Path(args.predictions)))
+    if any(r.get('split') == 'test' for r in refs.values()):
+        raise SystemExit('Refusing to build a TRF set from test references.')
+    if set(inputs) != set(refs):
+        raise ValueError('input and reference sample_id sets differ')
+    if pred_rows and all(p.get('sample_id') for p in pred_rows):
+        preds = index_by_sample(pred_rows, Path(args.predictions))
+        if set(preds) != set(refs):
+            raise ValueError('prediction and reference sample_id sets differ')
+        ordered = [(sid, prediction_text(preds[sid])) for sid in refs]
+    elif len(pred_rows) == len(refs):
+        ordered = [(sid, prediction_text(row)) for sid, row in zip(refs, pred_rows)]
+    else:
+        raise ValueError('predictions need sample_id, or one row per reference in the same order')
+
+    with np.load(args.standardized, allow_pickle=False) as npz:
+        u = np.array(npz['data_std'], dtype=np.float64)
+
+    kept = 0
+    n_invalid = 0
+    scored = []
+    out_path = Path(args.output)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    with out_path.open('w', encoding='utf-8') as handle:
+        for sid, text in ordered:
+            ref = refs[sid]
+            start, end = ref['target_row_start'], ref['target_row_end_exclusive']
+            target = u[start:end]
+            mse = per_sample_mse(
+                text,
+                target,
+                ref['window_mean_in_standardized_space'],
+                ref['window_std_in_standardized_space'],
+            )
             if mse is None:
+                n_invalid += 1
+            else:
+                scored.append(mse)
+            if not is_bad_case(mse, args.threshold):
                 continue
+            record = grpo_record(inputs[sid]['messages'], ref['solution'], sid)
+            handle.write(json.dumps(record, ensure_ascii=False, allow_nan=False) + '\n')
+            kept += 1
 
-            if mse > THRESHOLD:
-                n_bad += 1
-                rec_out = dict(rec)
-                rec_out["mse"] = mse
-                fout.write(json.dumps(rec_out, ensure_ascii=False) + "\n")
-                bad_mses.append(mse)
+    summary = {
+        'inputs': len(refs),
+        'invalid_forecasts': n_invalid,
+        'scored_forecasts': len(scored),
+        'kept': kept,
+        'threshold': args.threshold,
+        'mse_scale': 'training-standardized, after inverse window RevIN',
+        'output': str(out_path),
+    }
+    if scored:
+        summary['scored_mse_mean'] = float(np.mean(scored))
+        summary['scored_mse_min'] = float(np.min(scored))
+        summary['scored_mse_max'] = float(np.max(scored))
+    print(json.dumps(summary, ensure_ascii=False, indent=2))
 
-    print(f"input instances: {n_total}")
-    print(f"Length aligned(={REQUIRED_LEN})instances: {n_len_ok}")
-    print(f"MSE > {THRESHOLD} instances: {n_bad}")
-    if bad_mses:
-        print(f"badcase MSE mean: {np.mean(bad_mses):.6f} | "
-              f"min: {np.min(bad_mses):.6f} | max: {np.max(bad_mses):.6f}")
-    print(f"output to: {OUTPUT_PATH}")
 
-if __name__ == "__main__":
-    main()
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--inputs', required=True, help='{prefix}_{split}_inputs.jsonl from preprocessing')
+    parser.add_argument('--references', required=True, help='{prefix}_{split}_references.jsonl')
+    parser.add_argument('--standardized', required=True, help='{prefix}_standardized_data.npz')
+    parser.add_argument('--predictions', required=True, help='Inference JSONL over the same split')
+    parser.add_argument('--output', required=True, help='GRPO jsonl of bad cases')
+    parser.add_argument('--threshold', type=float, default=0.2, help='Keep grammatical forecasts with MSE above this value')
+    return parser
+
+
+if __name__ == '__main__':
+    run(build_parser().parse_args())

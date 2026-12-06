@@ -9,6 +9,6 @@ The correct flow should be: Preprocessing, IF, inference, Filtering, TRF, infere
 
 *IMPORTANT: DO use vLLM for inference, it is very important in accelerating.
 
-In the "preprocessing" file, FLOAT_FORMAT = "%.3f"  # this setting can be change based on the GPU memory usage, in our testing, 3, 4, and 5 do not show significant differences on results, but show differences on GPU memory usages.
+Forecast numerals use exactly three digits after the decimal point. That form is shared by the prompt, the reward parser, and evaluation (`forecast_protocol.py`).
 
 If some unforeseen problems are encountered, you can try reverting to SWIFT version v3.9.
